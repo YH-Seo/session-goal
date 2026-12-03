@@ -1,6 +1,8 @@
 export type Goal = {
   text: string
   status: 'active' | 'met' | 'done'
+  /** The short sidebar title written when the goal was set, without its prefix. */
+  title?: string
   reason?: string
   isRejected?: boolean
   /** Prompt to prefill in the next session; '' when Claude wrote none. */

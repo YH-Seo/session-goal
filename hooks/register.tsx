@@ -271,26 +271,28 @@ export const parseTitle = (reply: string) => {
   return title === '' || title.length > MAX_TITLE_LENGTH ? null : title
 }
 
-// Names the session without a conversation turn: a side completion writes the
-// title and the plugin calls the app's rename tool itself. False when either
-// step fails, so the caller can fall back to asking Claude.
-const renameSession = async ($: EngineInterface, text: string) => {
+// A side completion writes the short title; null when it gives none usable.
+const makeTitle = async ($: EngineInterface, text: string) => {
   try {
     const reply = await $.model.complete({
       model: 'haiku',
       prompt: titlePrompt(text),
       maxTokens: 100,
     })
-    const title = reply.isAnswered ? parseTitle(reply.text) : null
 
-    if (title === null) {
-      return false
-    }
+    return reply.isAnswered ? parseTitle(reply.text) : null
+  } catch {
+    return null
+  }
+}
 
+// Calls the app's rename tool itself, so no conversation turn is spent.
+const renameTo = async ($: EngineInterface, title: string) => {
+  try {
     const result = await $.tool.call({
       tool: SET_TITLE_TOOL,
       session_id: 'self',
-      title: `${GOAL_PREFIX}${title}`,
+      title,
     })
 
     return result.deny === undefined && result.isError !== true
@@ -299,12 +301,29 @@ const renameSession = async ($: EngineInterface, text: string) => {
   }
 }
 
+// The short title once the session is renamed, else null so the caller can
+// fall back to asking Claude.
+const renameSession = async ($: EngineInterface, text: string) => {
+  const title = await makeTitle($, text)
+
+  return title !== null && (await renameTo($, `${GOAL_PREFIX}${title}`))
+    ? title
+    : null
+}
+
 const setGoal = async ($: EngineInterface, text: string) => {
   await changeGoal($, () => ({ text, status: 'active' }))
   await update($, suggestion, () => null)
   // A command.run hook must not wait on the model; rename once it returns.
   void $.clock.after(0, async () => {
-    if (await renameSession($, text)) {
+    const title = await renameSession($, text)
+
+    if (title !== null) {
+      // Kept for the "[완료]" title, since the plugin cannot read the current one.
+      await changeGoal($, current =>
+        current?.text === text ? { ...current, title } : current,
+      )
+
       return
     }
 
@@ -319,32 +338,6 @@ const setGoal = async ($: EngineInterface, text: string) => {
       ].join('\n'),
     )
   })
-}
-
-const finishGoal = async (
-  $: EngineInterface,
-  target: Goal,
-  isOpenPending = false,
-) => {
-  await changeGoal($, () => ({
-    ...target,
-    status: 'done' as const,
-    isOpenPending,
-  }))
-  await update($, skipNextJudgement, () => true)
-  askClaude(
-    $,
-    [
-      `세션 목표가 완료 처리됐습니다: ${target.text}`,
-      '1. mcp__ccd_session_mgmt__set_session_title로 이 세션(session_id "self")의 제목을 "[완료] <짧은 제목>"으로 바꾸세요.',
-      '   지금 제목이 "목표: X"이면 X를 그대로 쓰고, 아니면 아래 규칙으로 새로 지으세요.',
-      TITLE_RULES.replace(/^/gm, '   '),
-      '2. 다음 세션에 넘길 일이 있으면, 새 세션의 첫 메시지로 그대로 쓸 인계 프롬프트를 ```handoff 코드 블록 하나에 쓰세요.',
-      '   이 대화를 못 본 사람도 이해하게 남은 일·관련 파일·결정 사항·끝난 상태를 담고, 넘길 일이 없으면 블록을 쓰지 마세요.',
-      '새 세션은 입력창 위 띠가 인계 프롬프트를 채워 엽니다. new_session 액션은 쓰지 마세요.',
-      '추가 작업은 시작하지 마세요.',
-    ].join('\n'),
-  )
 }
 
 const NEW_SESSION_URL = 'claude://code/new?source=desktop_action'
@@ -370,6 +363,126 @@ const openNewSession = async ($: EngineInterface, handoff?: string) => {
   if (exitCode !== 0) {
     $.ui.toast('session-goal: 새 세션 화면을 열지 못했습니다. 사이드바에서 시작해 주세요.')
   }
+}
+
+const DONE_PREFIX = '[완료] '
+
+const HANDOFF_RULES = [
+  '다음 세션에 넘길 일이 있으면, 새 세션의 첫 메시지로 그대로 쓸 인계 프롬프트를 ```handoff 코드 블록 하나에 쓰세요.',
+  '이 대화를 못 본 사람도 이해하게 남은 일·관련 파일·결정 사항·끝난 상태를 담으세요.',
+]
+
+const handoffPrompt = (text: string) =>
+  [
+    '[session-goal 인계] 이 메시지는 자동 요청입니다. 작업을 이어 가지 말고 인계 프롬프트만 쓰세요.',
+    `세션 목표가 완료 처리됐습니다: ${text}`,
+    ...HANDOFF_RULES,
+    '넘길 일이 없으면 `NONE`만 쓰세요.',
+  ].join('\n')
+
+/** The handoff from a fork's reply: '' for NONE, null when the reply is neither. */
+export const parseForkHandoff = (reply: string) => {
+  const handoff = parseHandoff(reply)
+
+  if (handoff !== null) {
+    return handoff
+  }
+
+  return /^NONE\b/.test(reply.trim()) ? '' : null
+}
+
+// A fork reads the whole conversation and answers off the transcript, so the
+// handoff needs no chat turn. Null when it gives nothing usable.
+const writeHandoff = async ($: EngineInterface, text: string) => {
+  try {
+    const reply = await $.model.fork({ prompt: handoffPrompt(text), effort: 'low' })
+
+    return reply.isAnswered ? parseForkHandoff(reply.text) : null
+  } catch {
+    return null
+  }
+}
+
+const renameDone = async ($: EngineInterface, target: Goal) => {
+  const title = target.title ?? (await makeTitle($, target.text))
+
+  return title !== null && (await renameTo($, `${DONE_PREFIX}${title}`))
+}
+
+// Asks Claude only for the parts the plugin could not do itself.
+const finishPrompt = (text: string, need: { title: boolean; handoff: boolean }) => {
+  const steps: string[] = []
+
+  if (need.title) {
+    steps.push(
+      `${SET_TITLE_TOOL}로 이 세션(session_id "self")의 제목을 "${DONE_PREFIX}<짧은 제목>"으로 바꾸세요.`,
+      `지금 제목이 "${GOAL_PREFIX}X"이면 X를 그대로 쓰고, 아니면 아래 규칙으로 새로 지으세요.`,
+      TITLE_RULES,
+    )
+  }
+
+  if (need.handoff) {
+    steps.push(
+      ...HANDOFF_RULES,
+      '넘길 일이 없으면 블록을 쓰지 마세요.',
+      '새 세션은 입력창 위 띠가 인계 프롬프트를 채워 엽니다. new_session 액션은 쓰지 마세요.',
+    )
+  }
+
+  return [
+    `세션 목표가 완료 처리됐습니다: ${text}`,
+    ...steps,
+    '추가 작업은 시작하지 마세요.',
+  ].join('\n')
+}
+
+const finishGoal = async (
+  $: EngineInterface,
+  target: Goal,
+  isOpenPending = false,
+) => {
+  await changeGoal($, () => ({
+    ...target,
+    status: 'done' as const,
+    proposal: undefined,
+    isOpenPending: false,
+  }))
+  // A command.run hook must not wait on the model; finish once it returns.
+  void $.clock.after(0, async () => {
+    const [isRenamed, handoff] = await Promise.all([
+      renameDone($, target),
+      writeHandoff($, target.text),
+    ])
+    const isSameDone = (current: Goal | null): current is Goal =>
+      current?.text === target.text && current.status === 'done'
+
+    if (handoff !== null) {
+      await changeGoal($, current =>
+        isSameDone(current) ? { ...current, handoff } : current,
+      )
+
+      if (isOpenPending) {
+        await openNewSession($, handoff || undefined)
+      }
+    }
+
+    if (isRenamed && handoff !== null) {
+      return
+    }
+
+    if (handoff === null && isOpenPending) {
+      // Opens once Claude has written the handoff (turn.complete).
+      await changeGoal($, current =>
+        isSameDone(current) ? { ...current, isOpenPending: true } : current,
+      )
+    }
+
+    await update($, skipNextJudgement, () => true)
+    askClaude(
+      $,
+      finishPrompt(target.text, { title: !isRenamed, handoff: handoff === null }),
+    )
+  })
 }
 
 export const register: Register = on => {
@@ -614,10 +727,7 @@ export const register: Register = on => {
             key="finish"
             variant="primary"
             label="완료하고 새 세션으로"
-            onPress={async () => {
-              // Opens once Claude has written the handoff (turn.complete).
-              await finishGoal($, current, true)
-            }}
+            onPress={() => finishGoal($, current, true)}
           />,
           <Button
             key="finish-only"
@@ -632,6 +742,7 @@ export const register: Register = on => {
             onPress={() =>
               changeGoal($, () => ({
                 text: current.text,
+                title: current.title,
                 status: 'active' as const,
                 isRejected: true,
               }))

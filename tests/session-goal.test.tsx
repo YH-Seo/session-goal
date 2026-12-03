@@ -2,6 +2,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { parseForkHandoff } from '../hooks/register'
+
 const BAND = {
   plugin: 'session-goal',
   component: 'AbovePrompt',
@@ -33,11 +35,14 @@ const setUp = async (
     withGoal = true,
     stored = {},
     rename,
+    handoff,
   }: {
     withGoal?: boolean
     stored?: Record<string, unknown>
     /** The side model's title reply, and whether the rename tool refuses. */
-    rename?: { reply: string; isDenied?: boolean }
+    rename?: { reply: string; isDenied?: boolean; isDoneDenied?: boolean }
+    /** The fork's reply to the handoff request; the verdict when left out. */
+    handoff?: string
   } = {},
 ) => {
   const renames: unknown[] = []
@@ -49,7 +54,11 @@ const setUp = async (
     on('tool.call', (_, e) => {
       renames.push(e)
 
-      return rename.isDenied ? { deny: 'not allowed' } : { result: {} }
+      const isDone = String((e as { title?: unknown }).title).startsWith('[완료]')
+
+      return rename.isDenied || (isDone && rename.isDoneDenied)
+        ? { deny: 'not allowed' }
+        : { result: {} }
     })
   }
 
@@ -103,8 +112,13 @@ const setUp = async (
   const forks: string[] = []
 
   on('model.fork', (_, e) => {
-    judgements += 1
     forks.push(e.prompt)
+
+    if (e.prompt.startsWith('[session-goal 인계]')) {
+      return { value: { isAnswered: true, text: handoff ?? verdict, usage: USAGE } }
+    }
+
+    judgements += 1
 
     return { value: { isAnswered: true, text: verdict, usage: USAGE } }
   })
@@ -525,4 +539,116 @@ test('a start drops rows of sessions untouched for 90 days and keeps the rest', 
   expect(keys).not.toContain('session:broken')
   expect(keys).toContain('session:recent')
   expect(keys).toContain('session:unstamped')
+})
+
+const DONE = {
+  command: 'session-done',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: false, columns: 80 },
+} as const
+
+const HANDOFF = '```handoff\n남은 일: 배포 확인\n```'
+const HANDOFF_URL = `open: open claude://code/new?source=desktop_action&q=${encodeURIComponent('남은 일: 배포 확인')}`
+
+test('a fork reply gives the handoff block, an empty one for NONE, else nothing', () => {
+  expect(parseForkHandoff(`정리:\n${HANDOFF}`)).toBe('남은 일: 배포 확인')
+  expect(parseForkHandoff('NONE')).toBe('')
+  expect(parseForkHandoff('남은 일은 배포 확인입니다.')).toBe(null)
+})
+
+test('/session-done renames and writes the handoff with no chat turn', async ($, on) => {
+  const { clock, prompts, renames, forks } = await setUp($, on, 'NOT_MET: x', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: HANDOFF,
+  })
+
+  await $.command.run(DONE)
+  await clock.advance(0)
+  expect(renames.at(-1)).toMatchObject({ title: '[완료] 로그인 버그 수정' })
+  expect(forks.at(-1)).toContain('[session-goal 인계]')
+  expect(prompts).toEqual([])
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /목표 완료/ })).not.toBe(undefined)
+  await ui.press({ key: 'new-session' })
+  expect(prompts).toContain(HANDOFF_URL)
+  await ui.unmount()
+})
+
+test('finishing for a new session opens it as soon as the fork answers', async ($, on) => {
+  const { clock, prompts } = await setUp($, on, 'MET: fixed', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: HANDOFF,
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  await ui.press({ key: 'finish' })
+  await clock.advance(0)
+  expect(prompts).toEqual([HANDOFF_URL])
+  // A later turn does not open a second one.
+  await $.turn.complete({ ...TURN, turnId: 't2' })
+  await clock.advance(0)
+  expect(prompts).toEqual([HANDOFF_URL])
+  await ui.unmount()
+})
+
+test('a NONE handoff opens the new session empty', async ($, on) => {
+  const { clock, prompts } = await setUp($, on, 'MET: fixed', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: 'NONE',
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  await ui.press({ key: 'finish' })
+  await clock.advance(0)
+  expect(prompts).toEqual(['open: open claude://code/new?source=desktop_action'])
+  await ui.unmount()
+})
+
+test('an unusable handoff asks Claude for the handoff only', async ($, on) => {
+  const { clock, prompts, renames, answerWith } = await setUp($, on, 'MET: fixed', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: '잘 모르겠습니다.',
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  await ui.press({ key: 'finish' })
+  await clock.advance(0)
+  expect(renames.at(-1)).toMatchObject({ title: '[완료] 로그인 버그 수정' })
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).toContain('```handoff')
+  expect(prompts[0]).not.toContain('set_session_title')
+
+  answerWith(`정리했습니다.\n\n${HANDOFF}\n`)
+  await $.turn.complete({ ...TURN, turnId: 't2' })
+  await clock.advance(0)
+  expect(prompts).toContain(HANDOFF_URL)
+  await ui.unmount()
+})
+
+test('a refused done rename asks Claude for the title only', async ($, on) => {
+  const { clock, prompts } = await setUp($, on, 'NOT_MET: x', {
+    rename: { reply: '로그인 버그 수정', isDoneDenied: true },
+    handoff: HANDOFF,
+  })
+
+  await $.command.run(DONE)
+  await clock.advance(0)
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).toContain('[완료]')
+  expect(prompts[0]).not.toContain('```handoff')
 })
