@@ -36,6 +36,7 @@ const setUp = async (
     stored = {},
     rename,
     handoff,
+    replies = [],
   }: {
     withGoal?: boolean
     stored?: Record<string, unknown>
@@ -43,6 +44,8 @@ const setUp = async (
     rename?: { reply: string; isDenied?: boolean; isDoneDenied?: boolean }
     /** The fork's reply to the handoff request; the verdict when left out. */
     handoff?: string
+    /** Replies to the judge and suggest forks, used in order before `verdict`. */
+    replies?: string[]
   } = {},
 ) => {
   const renames: unknown[] = []
@@ -120,7 +123,9 @@ const setUp = async (
 
     judgements += 1
 
-    return { value: { isAnswered: true, text: verdict, usage: USAGE } }
+    return {
+      value: { isAnswered: true, text: replies.shift() ?? verdict, usage: USAGE },
+    }
   })
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -346,6 +351,93 @@ test('a NONE reply keeps the plain hint', async ($, on) => {
 
   expect(await ui.find({ type: 'Text', text: /추정 목표/ })).toBe(undefined)
   expect(await ui.find({ type: 'Text', text: /세션 목표 없음/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a NONE reply tries again on the next answered turn', async ($, on) => {
+  const { clock, judgements, store } = await setUp($, on, 'GOAL: 결제 오류 수정', {
+    withGoal: false,
+    replies: ['NONE'],
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+  expect(judgements()).toBe(1)
+  await $.turn.complete({ ...TURN, turnId: 't2' })
+  await clock.advance(0)
+  expect(judgements()).toBe(2)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /추정 목표/ })).not.toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /결제 오류/ })).not.toBe(undefined)
+  await ui.unmount()
+
+  // Found: no more tries after this.
+  await $.turn.complete({ ...TURN, turnId: 't3' })
+  await clock.advance(0)
+  expect(judgements()).toBe(2)
+  expect(store.get('session:sess-1')).toMatchObject({
+    hasSuggested: true,
+    suggestion: '결제 오류 수정',
+  })
+})
+
+test('the suggestion gives up after three NONE replies', async ($, on) => {
+  const { clock, judgements } = await setUp($, on, 'NONE', { withGoal: false })
+
+  for (const turnId of ['t1', 't2', 't3', 't4', 't5']) {
+    await $.turn.complete({ ...TURN, turnId })
+    await clock.advance(0)
+  }
+
+  expect(judgements()).toBe(3)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /세션 목표 없음/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a suggestion not yet answered comes back after an app restart', async ($, on) => {
+  const { clock, judgements } = await setUp($, on, 'GOAL: 다른 목표', {
+    withGoal: false,
+    stored: {
+      'session:sess-1': {
+        goal: null,
+        isHintHidden: false,
+        hasSuggested: true,
+        suggestTries: 1,
+        suggestion: '결제 오류 수정',
+      },
+    },
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+  expect(judgements()).toBe(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /결제 오류/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a row from before 0.9.0 that suggested nothing suggests again', async ($, on) => {
+  const { clock, judgements } = await setUp($, on, 'GOAL: 결제 오류 수정', {
+    withGoal: false,
+    stored: {
+      'session:sess-1': { goal: null, isHintHidden: false, hasSuggested: true },
+    },
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+  expect(judgements()).toBe(1)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /결제 오류/ })).not.toBe(undefined)
   await ui.unmount()
 })
 

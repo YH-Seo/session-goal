@@ -20,12 +20,28 @@ const hasSuggested = atom(
   { plugin: 'session-goal', key: 'hasSuggested' } as const,
   false,
 )
+const isSuggesting = atom(
+  { plugin: 'session-goal', key: 'isSuggesting' } as const,
+  false,
+)
+const suggestTries = atom(
+  { plugin: 'session-goal', key: 'suggestTries' } as const,
+  0,
+)
+
+// A first message is often too short to tell the goal, so a NONE reply tries
+// again after the next answered turn, up to this many model calls a session.
+export const MAX_SUGGEST_TRIES = 3
 
 // $.state lives only while the app runs; mirror what must outlast a restart.
 type Saved = {
   goal: Goal | null
   isHintHidden: boolean
   hasSuggested: boolean
+  /** Inference calls made so far; absent before 0.9.0. */
+  suggestTries?: number
+  /** The inferred goal still waiting for set or skip; absent before 0.9.0. */
+  suggestion?: string | null
   /** When this row was last written (ms since the epoch); absent before 0.5.0. */
   updatedAt?: number
 }
@@ -46,6 +62,8 @@ const save = async ($: EngineInterface) => {
     goal: await read($, goal),
     isHintHidden: await read($, isHintHidden),
     hasSuggested: await read($, hasSuggested),
+    suggestTries: await read($, suggestTries),
+    suggestion: await read($, suggestion),
     updatedAt: await $.clock.now(),
   }
 
@@ -80,8 +98,8 @@ const hideHint = async ($: EngineInterface) => {
   await save($)
 }
 
-const markSuggested = async ($: EngineInterface) => {
-  await update($, hasSuggested, () => true)
+const countSuggestTry = async ($: EngineInterface) => {
+  await update($, suggestTries, n => n + 1)
   await save($)
 }
 
@@ -98,11 +116,14 @@ const restore = async ($: EngineInterface) => {
   if (isSaved(saved)) {
     await update($, goal, () => saved.goal)
     await update($, isHintHidden, () => saved.isHintHidden)
-    await update($, hasSuggested, () => saved.hasSuggested)
-
-    if (saved.goal !== null) {
-      await update($, suggestion, () => null)
-    }
+    // Before 0.9.0 the one try was marked before the model answered, so a
+    // NONE left the session with no suggestion for good: such a row tries again.
+    const isOld = saved.suggestTries === undefined
+    await update($, hasSuggested, () => (isOld ? false : saved.hasSuggested))
+    await update($, suggestTries, () => saved.suggestTries ?? 0)
+    await update($, suggestion, () =>
+      saved.goal === null ? (saved.suggestion ?? null) : null,
+    )
   }
 
   const own = await storeKey($)
@@ -225,6 +246,14 @@ export const parseSuggestedGoal = (reply: string) => {
 }
 
 const suggest = async ($: EngineInterface) => {
+  try {
+    await inferGoal($)
+  } finally {
+    await update($, isSuggesting, () => false)
+  }
+}
+
+const inferGoal = async ($: EngineInterface) => {
   const reply = await $.model.fork({ prompt: suggestPrompt })
 
   if (!reply.isAnswered) {
@@ -238,6 +267,8 @@ const suggest = async ($: EngineInterface) => {
   }
 
   await update($, suggestion, () => text)
+  await update($, hasSuggested, () => true)
+  await save($)
 }
 
 const askClaude = ($: EngineInterface, text: string) => {
@@ -587,10 +618,16 @@ export const register: Register = on => {
       e.reason === 'answer' &&
       current === null &&
       !(await read($, hasSuggested)) &&
-      !(await read($, isHintHidden))
+      !(await read($, isHintHidden)) &&
+      (await read($, suggestion)) === null &&
+      !(await read($, isSuggesting)) &&
+      (await read($, suggestTries)) < MAX_SUGGEST_TRIES
     ) {
-      // One extra model call per session: the first answered turn without a goal.
-      await markSuggested($)
+      // One model call per answered turn without a goal, until a goal is
+      // inferred or MAX_SUGGEST_TRIES calls have run. isSuggesting keeps a
+      // turn that ends while a call runs from starting a second one.
+      await update($, isSuggesting, () => true)
+      await countSuggestTry($)
       void $.clock.after(0, () => {
         void suggest($)
       })

@@ -28,8 +28,12 @@ declare module 'claude-code' {
       skipNextJudgement: boolean
       /** Goal inferred from the conversation, offered in the band until set or skipped. */
       suggestion: string | null
-      /** The one inference per session has run (or been skipped). */
+      /** A goal has been inferred this session; no more inference runs. */
       hasSuggested: boolean
+      /** Inference model calls made this session, capped at MAX_SUGGEST_TRIES. */
+      suggestTries: number
+      /** An inference call is running; a turn ending meanwhile starts none. */
+      isSuggesting: boolean
     }
   }
 }
