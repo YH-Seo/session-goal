@@ -27,7 +27,7 @@ claude plugin install session-goal --marketplace YH-Seo/session-goal
 | `/session-goal clear` | Clears the goal |
 | `/session-done` | Marks the goal done and renames the session to `[완료] ...` without a chat turn (falls back to asking Claude) |
 
-When a session has no goal, the first answered turn makes one extra model call that reads the conversation and infers a goal. The band above the prompt then shows `추정 목표: ...` with a button to set it as the session goal and one to skip. If the conversation is too short to tell, the band keeps the plain hint. This runs once per session.
+When a session has no goal, the first answered turn makes one extra model call that reads the conversation and infers a goal. The band above the prompt then shows `추정 목표: ...` with a button to set it as the session goal and one to skip. If the conversation is too short to tell, the band keeps the plain hint and the next answered turn tries again, up to three calls a session. Once a goal is inferred, no more calls run, and the suggestion stays in the band across restarts until you set or skip it.
 
 After each answered turn, one extra model call reads the conversation and judges the goal. When it looks met, the band above the prompt shows the reason with three buttons: finish and open a new session, finish only, or reject the verdict. After finishing only, the band keeps a button to open the new session later.
 
@@ -42,7 +42,7 @@ The goal is kept in the plugin's own store under the session's id, so it comes b
 ## Limits
 
 - Opening a new session uses the `claude://code/new` link through macOS `open`, so that button works on macOS with the Claude desktop app only.
-- The goal inference adds one model call per session that starts without a goal.
+- The goal inference adds up to three model calls per session that starts without a goal, and stops at the first inferred goal.
 - The automatic judgement adds one model call per turn in sessions that have a goal.
 - Finishing a goal adds one model call over the whole conversation for the handoff, at low effort.
 - The handoff is cut at 4,000 characters to keep the link short.
