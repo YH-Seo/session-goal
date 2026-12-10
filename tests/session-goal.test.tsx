@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { parseForkHandoff } from '../hooks/register'
+import { ARCHIVE_AFTER_TURN_MS, archiveFailure, parseForkHandoff } from '../hooks/register'
 
 const BAND = {
   plugin: 'session-goal',
@@ -37,6 +37,8 @@ const setUp = async (
     rename,
     handoff,
     replies = [],
+    archive = {},
+    isOpenFailing = false,
   }: {
     withGoal?: boolean
     stored?: Record<string, unknown>
@@ -46,24 +48,42 @@ const setUp = async (
     handoff?: string
     /** Replies to the judge and suggest forks, used in order before `verdict`. */
     replies?: string[]
+    /** How the app answers the archive call: refused, or a plain result text. */
+    archive?: { deny?: string; text?: string }
+    /** `open` of the new-session link exits non-zero. */
+    isOpenFailing?: boolean
   } = {},
 ) => {
   const renames: unknown[] = []
+  const prompts: string[] = []
 
   if (rename) {
     on('model.complete', () => ({
       value: { isAnswered: true, text: rename.reply, usage: USAGE },
     }))
-    on('tool.call', (_, e) => {
-      renames.push(e)
-
-      const isDone = String((e as { title?: unknown }).title).startsWith('[완료]')
-
-      return rename.isDenied || (isDone && rename.isDoneDenied)
-        ? { deny: 'not allowed' }
-        : { result: {} }
-    })
   }
+
+  on('tool.call', (_, e) => {
+    if (e.tool === 'mcp__ccd_session_mgmt__archive_session') {
+      prompts.push(`archive: ${String((e as { session_id?: unknown }).session_id)}`)
+
+      return archive.deny !== undefined
+        ? { deny: archive.deny }
+        : { result: {}, text: archive.text ?? 'Archived.' }
+    }
+
+    if (!rename) {
+      return { deny: 'no rename in this test' }
+    }
+
+    renames.push(e)
+
+    const isDone = String((e as { title?: unknown }).title).startsWith('[완료]')
+
+    return rename.isDenied || (isDone && rename.isDoneDenied)
+      ? { deny: 'not allowed' }
+      : { result: {} }
+  })
 
   const clock = mock.clock(on)
   // The test's own store, so a test can look at what the plugin left in it.
@@ -82,7 +102,6 @@ const setUp = async (
   })
   on('store.keys', () => ({ value: [...store.keys()] }))
   on('session.id', () => ({ value: 'sess-1' }))
-  const prompts: string[] = []
   let judgements = 0
   let answer = ''
 
@@ -96,7 +115,7 @@ const setUp = async (
 
     return {
       value: {
-        exitCode: 0,
+        exitCode: isOpenFailing ? 1 : 0,
         stdout: '',
         stderr: '',
         isStdoutTruncated: false,
@@ -659,7 +678,8 @@ test('/session-done renames and writes the handoff with no chat turn', async ($,
   await clock.advance(0)
   expect(renames.at(-1)).toMatchObject({ title: '[완료] 로그인 버그 수정' })
   expect(forks.at(-1)).toContain('[session-goal 인계]')
-  expect(prompts).toEqual([])
+  // Finishing only archives the session once the title and handoff are in.
+  expect(prompts).toEqual(['archive: self'])
 
   const ui = await $.ui.mount(BAND)
 
@@ -682,11 +702,12 @@ test('finishing for a new session opens it as soon as the fork answers', async (
 
   await ui.press({ key: 'finish' })
   await clock.advance(0)
-  expect(prompts).toEqual([HANDOFF_URL])
-  // A later turn does not open a second one.
+  // The new session opens first: archiving ends this one.
+  expect(prompts).toEqual([HANDOFF_URL, 'archive: self'])
+  // A later turn does not open a second one or archive again.
   await $.turn.complete({ ...TURN, turnId: 't2' })
-  await clock.advance(0)
-  expect(prompts).toEqual([HANDOFF_URL])
+  await clock.advance(ARCHIVE_AFTER_TURN_MS)
+  expect(prompts).toEqual([HANDOFF_URL, 'archive: self'])
   await ui.unmount()
 })
 
@@ -703,7 +724,10 @@ test('a NONE handoff opens the new session empty', async ($, on) => {
 
   await ui.press({ key: 'finish' })
   await clock.advance(0)
-  expect(prompts).toEqual(['open: open claude://code/new?source=desktop_action'])
+  expect(prompts).toEqual([
+    'open: open claude://code/new?source=desktop_action',
+    'archive: self',
+  ])
   await ui.unmount()
 })
 
@@ -729,6 +753,10 @@ test('an unusable handoff asks Claude for the handoff only', async ($, on) => {
   await $.turn.complete({ ...TURN, turnId: 't2' })
   await clock.advance(0)
   expect(prompts).toContain(HANDOFF_URL)
+  // Archived only once the app has had time to see the turn end.
+  expect(prompts).not.toContain('archive: self')
+  await clock.advance(ARCHIVE_AFTER_TURN_MS)
+  expect(prompts.slice(-2)).toEqual([HANDOFF_URL, 'archive: self'])
   await ui.unmount()
 })
 
@@ -743,4 +771,67 @@ test('a refused done rename asks Claude for the title only', async ($, on) => {
   expect(prompts.length).toBe(1)
   expect(prompts[0]).toContain('[완료]')
   expect(prompts[0]).not.toContain('```handoff')
+})
+
+test('a refused archive stops, says why and offers a retry', async ($, on) => {
+  const { clock, prompts } = await setUp($, on, 'NOT_MET: x', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: HANDOFF,
+    archive: { deny: 'Session is pinned.' },
+  })
+
+  await $.command.run(DONE)
+  await clock.advance(0)
+  expect(prompts.filter(text => text === 'archive: self').length).toBe(1)
+  expect(prompts.some(text => text.startsWith('toast:') && text.includes('Session is pinned.'))).toBe(true)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /세션 보관 중단/ })).not.toBe(undefined)
+  expect(await ui.find({ type: 'Text', text: /Session is pinned/ })).not.toBe(undefined)
+  await ui.press({ key: 'archive' })
+  expect(prompts.filter(text => text === 'archive: self').length).toBe(2)
+  await ui.unmount()
+})
+
+test('an archive answered as not archived counts as a failure', async ($, on) => {
+  const { clock } = await setUp($, on, 'NOT_MET: x', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: HANDOFF,
+    archive: { text: 'Session is still working, so it was not archived.' },
+  })
+
+  await $.command.run(DONE)
+  await clock.advance(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  expect(await ui.find({ type: 'Text', text: /세션 보관 중단/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a new session that fails to open keeps this one unarchived', async ($, on) => {
+  const { clock, prompts } = await setUp($, on, 'MET: fixed', {
+    rename: { reply: '로그인 버그 수정' },
+    handoff: HANDOFF,
+    isOpenFailing: true,
+  })
+
+  await $.turn.complete(TURN)
+  await clock.advance(0)
+
+  const ui = await $.ui.mount(BAND)
+
+  await ui.press({ key: 'finish' })
+  await clock.advance(ARCHIVE_AFTER_TURN_MS)
+  expect(prompts).not.toContain('archive: self')
+  expect(await ui.find({ type: 'Text', text: /세션 보관 중단/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('an archive failure is read from a deny, an error or a refusal text', () => {
+  expect(archiveFailure({ deny: 'no' })).toBe('no')
+  expect(archiveFailure({ isError: true, text: 'Session x not found.' })).toBe('Session x not found.')
+  expect(archiveFailure({ text: 'Session is pinned and was not archived.' })).not.toBe(null)
+  expect(archiveFailure({ text: 'Archived.' })).toBe(null)
 })

@@ -388,13 +388,86 @@ export const newSessionUrl = (handoff?: string) =>
     ? `${NEW_SESSION_URL}&q=${encodeURIComponent(handoff)}`
     : NEW_SESSION_URL
 
+// True once the new session's window is open.
 const openNewSession = async ($: EngineInterface, handoff?: string) => {
   const { exitCode } = await $.process.run(['open', newSessionUrl(handoff)])
 
   if (exitCode !== 0) {
     $.ui.toast('session-goal: 새 세션 화면을 열지 못했습니다. 사이드바에서 시작해 주세요.')
   }
+
+  return exitCode === 0
 }
+
+const ARCHIVE_TOOL = 'mcp__ccd_session_mgmt__archive_session'
+// A turn.complete hook runs before the app counts the session as idle, and the
+// app refuses to archive a session that is still working.
+export const ARCHIVE_AFTER_TURN_MS = 1500
+const MAX_ARCHIVE_ERROR_LENGTH = 300
+
+// The app answers some refusals (working, pinned, open on screen) as a plain
+// result that says the session was not archived.
+const isArchiveRefusal = (text: string) =>
+  /not archived|was not archived|isn't archived|보관하지 않/i.test(text)
+
+/** Why archiving failed, or null once the app archived the session. */
+export const archiveFailure = (result: {
+  deny?: string
+  isError?: boolean
+  text?: string
+}) => {
+  if (result.deny !== undefined) {
+    return result.deny
+  }
+
+  if (result.isError === true) {
+    return result.text ?? '알 수 없는 오류'
+  }
+
+  return result.text !== undefined && isArchiveRefusal(result.text) ? result.text : null
+}
+
+// Stops the finish here: the card keeps the reason and a retry, a toast says so.
+const stopArchive = async ($: EngineInterface, reason: string) => {
+  const brief = reason.trim().slice(0, MAX_ARCHIVE_ERROR_LENGTH)
+
+  await changeGoal($, current =>
+    current?.status === 'done'
+      ? { ...current, isArchiveAfterTurn: false, archiveError: brief }
+      : current,
+  )
+  $.ui.toast(`session-goal: 세션을 보관하지 못해 멈췄습니다. ${brief}`)
+}
+
+// The last step of a finish: archiving ends this session's process, so
+// everything else (rename, handoff, new session) must be done before it.
+const archiveSelf = async ($: EngineInterface) => {
+  await changeGoal($, current =>
+    current === null
+      ? current
+      : { ...current, isArchiveAfterTurn: false, archiveError: undefined },
+  )
+
+  let failure: string | null
+
+  try {
+    failure = archiveFailure(
+      await $.tool.call({
+        tool: ARCHIVE_TOOL,
+        session_id: 'self',
+        reason: '세션 목표 완료',
+      }),
+    )
+  } catch (error) {
+    failure = String(error)
+  }
+
+  if (failure !== null) {
+    await stopArchive($, failure)
+  }
+}
+
+const NOT_OPENED = '새 세션 화면을 열지 못해 보관하지 않았습니다.'
 
 const DONE_PREFIX = '[완료] '
 
@@ -477,6 +550,8 @@ const finishGoal = async (
     status: 'done' as const,
     proposal: undefined,
     isOpenPending: false,
+    isArchiveAfterTurn: false,
+    archiveError: undefined,
   }))
   // A command.run hook must not wait on the model; finish once it returns.
   void $.clock.after(0, async () => {
@@ -487,26 +562,41 @@ const finishGoal = async (
     const isSameDone = (current: Goal | null): current is Goal =>
       current?.text === target.text && current.status === 'done'
 
+    let canArchive = true
+
     if (handoff !== null) {
       await changeGoal($, current =>
         isSameDone(current) ? { ...current, handoff } : current,
       )
 
       if (isOpenPending) {
-        await openNewSession($, handoff || undefined)
+        canArchive = await openNewSession($, handoff || undefined)
       }
     }
 
+    if (!canArchive) {
+      await stopArchive($, NOT_OPENED)
+    }
+
     if (isRenamed && handoff !== null) {
+      if (canArchive) {
+        await archiveSelf($)
+      }
+
       return
     }
 
-    if (handoff === null && isOpenPending) {
-      // Opens once Claude has written the handoff (turn.complete).
-      await changeGoal($, current =>
-        isSameDone(current) ? { ...current, isOpenPending: true } : current,
-      )
-    }
+    // Claude finishes the rest in a turn; the new session opens and this one
+    // is archived when that turn ends (turn.complete).
+    await changeGoal($, current =>
+      isSameDone(current)
+        ? {
+            ...current,
+            isOpenPending: handoff === null && isOpenPending,
+            isArchiveAfterTurn: canArchive,
+          }
+        : current,
+    )
 
     await update($, skipNextJudgement, () => true)
     askClaude(
@@ -527,7 +617,7 @@ export const register: Register = on => {
     })
     await $.command.register({
       name: 'session-done',
-      description: '세션 목표를 완료 처리하고 새 세션을 안내합니다',
+      description: '세션 목표를 완료 처리하고 이 세션을 보관합니다',
     })
 
     return next(e)
@@ -578,19 +668,34 @@ export const register: Register = on => {
 
     const finished = await read($, goal)
 
-    if (finished?.status === 'done' && finished.handoff === undefined) {
-      const handoff = parseHandoff(result.text)
+    if (finished?.status === 'done') {
+      let canArchive = finished.isArchiveAfterTurn === true
 
-      if (handoff !== null || finished.isOpenPending) {
-        await changeGoal($, current =>
-          current === null
-            ? current
-            : { ...current, handoff: handoff ?? '', isOpenPending: false },
-        )
+      if (finished.handoff === undefined) {
+        const handoff = parseHandoff(result.text)
+
+        if (handoff !== null || finished.isOpenPending) {
+          await changeGoal($, current =>
+            current === null
+              ? current
+              : { ...current, handoff: handoff ?? '', isOpenPending: false },
+          )
+        }
+
+        if (finished.isOpenPending && !(await openNewSession($, handoff ?? undefined))) {
+          if (canArchive) {
+            await stopArchive($, NOT_OPENED)
+          }
+
+          canArchive = false
+        }
       }
 
-      if (finished.isOpenPending) {
-        await openNewSession($, handoff ?? undefined)
+      if (canArchive) {
+        await changeGoal($, current =>
+          current === null ? current : { ...current, isArchiveAfterTurn: false },
+        )
+        void $.clock.after(ARCHIVE_AFTER_TURN_MS, () => archiveSelf($))
       }
     }
 
@@ -727,6 +832,30 @@ export const register: Register = on => {
             variant="secondary"
             label="건너뛰기"
             onPress={() => hideHint($)}
+          />,
+        ],
+      })
+    }
+
+    if (current.status === 'done' && current.archiveError !== undefined) {
+      return card({
+        key: 'card-archive-stopped',
+        tone: 'warning',
+        badge: '★ 목표 완료 · 세션 보관 중단',
+        title: current.text,
+        note: `세션을 보관하지 못해 멈췄습니다: ${current.archiveError}`,
+        buttons: [
+          <Button
+            key="archive"
+            variant="primary"
+            label="다시 보관"
+            onPress={() => archiveSelf($)}
+          />,
+          <Button
+            key="new-session"
+            variant="secondary"
+            label={current.handoff ? '인계해서 새 세션 열기' : '새 세션 열기'}
+            onPress={() => openNewSession($, current.handoff || undefined)}
           />,
         ],
       })
