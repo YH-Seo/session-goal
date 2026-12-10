@@ -9,6 +9,10 @@ export type Goal = {
   handoff?: string
   /** Open the new session as soon as the handoff turn ends. */
   isOpenPending?: boolean
+  /** Archive this session once the turn that asked Claude for the rest ends. */
+  isArchiveAfterTurn?: boolean
+  /** Why archiving this session stopped; the card shows it with a retry. */
+  archiveError?: string
   /** A different goal the judgement recommends, waiting for keep or change. */
   proposal?: GoalProposal
   /** The last proposal the person declined by keeping this goal. */
