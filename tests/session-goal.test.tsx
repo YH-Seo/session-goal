@@ -2,7 +2,15 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { ARCHIVE_AFTER_TURN_MS, archiveFailure, parseForkHandoff } from '../hooks/register'
+import {
+  ARCHIVE_AFTER_TURN_MS,
+  archiveFailure,
+  parseForkHandoff,
+  shortTitle,
+} from '../hooks/register'
+
+// Two waits between the three rename tries.
+const RENAME_WAIT_MS = 3000
 
 const BAND = {
   plugin: 'session-goal',
@@ -179,15 +187,16 @@ const USAGE = {
   cache_read_input_tokens: 0,
 }
 
-test('setting a goal asks for the title and skips judging that turn', async ($, on) => {
-  const { clock, prompts, judgements } = await setUp($, on, 'MET: fixed')
+test('setting a goal never sends Claude a message, even when no rename works', async ($, on) => {
+  const { clock, prompts, judgements } = await setUp($, on, 'NOT_MET: x')
 
-  expect(prompts[0]).toContain('목표: 로그인 버그 수정')
-  expect(prompts[0]).toContain('18자 이내')
-  expect(prompts[0]).not.toContain('목표: 로그인 버그 수정"')
+  await clock.advance(RENAME_WAIT_MS)
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).toStartWith('toast: ')
+  expect(prompts[0]).toContain('no rename in this test')
   await $.turn.complete(TURN)
   await clock.advance(0)
-  expect(judgements()).toBe(0)
+  expect(judgements()).toBe(1)
 })
 
 test('setting a goal renames the session itself, with no turn, and judges the next one', async ($, on) => {
@@ -207,25 +216,32 @@ test('setting a goal renames the session itself, with no turn, and judges the ne
   expect(judgements()).toBe(1)
 })
 
-test('a refused rename falls back to asking Claude', async ($, on) => {
-  const { clock, prompts, renames, judgements } = await setUp($, on, 'MET: fixed', {
+test('a refused rename is tried again, then only toasts', async ($, on) => {
+  const { clock, prompts, renames } = await setUp($, on, 'MET: fixed', {
     rename: { reply: '로그인 버그 수정', isDenied: true },
   })
 
-  expect(renames.length).toBe(1)
-  expect(prompts[0]).toContain('18자 이내')
-  await $.turn.complete(TURN)
-  await clock.advance(0)
-  expect(judgements()).toBe(0)
+  await clock.advance(RENAME_WAIT_MS)
+  expect(renames.length).toBe(3)
+  expect(prompts).toEqual([
+    `toast: ${JSON.stringify({ text: 'session-goal: 세션 제목을 바꾸지 못했습니다. not allowed' })}`,
+  ])
 })
 
-test('a title reply that is empty or too long is not used', async ($, on) => {
+test('a title reply that is empty or too long gives way to the goal\'s own words', async ($, on) => {
   const { prompts, renames } = await setUp($, on, 'MET: fixed', {
     rename: { reply: '이 세션은 로그인 화면에서 발생하는 버그를 고치고 테스트까지 마치는 것이 목표입니다' },
   })
 
-  expect(renames).toEqual([])
-  expect(prompts[0]).toContain('18자 이내')
+  expect(renames).toEqual([expect.objectContaining({ title: '목표: 로그인 버그 수정' })])
+  expect(prompts).toEqual([])
+})
+
+test('a short title is the goal\'s first sentence, cut to the sidebar', () => {
+  expect(shortTitle('로그인 버그 수정')).toBe('로그인 버그 수정')
+  expect(shortTitle('PL-36319 확인할 것 3가지를 조사합니다. 승인하면 끝')).toBe(
+    'PL-36319 확인할 것 3가지…',
+  )
 })
 
 test('a MET verdict offers a new session and starts no work', async ($, on) => {
@@ -236,10 +252,9 @@ test('a MET verdict offers a new session and starts no work', async ($, on) => {
   )
 
   await $.turn.complete(TURN)
-  await $.turn.complete({ ...TURN, turnId: 't2' })
   await clock.advance(0)
   expect(judgements()).toBe(1)
-  expect(prompts.length).toBe(1)
+  expect(prompts).toEqual([])
 
   const ui = await $.ui.mount(BAND)
 
@@ -323,7 +338,8 @@ test('without a goal the first answered turn suggests one from the chat', async 
   expect(await ui.find({ type: 'Text', text: /결제 오류/ })).not.toBe(undefined)
   await ui.press({ key: 'accept' })
   await clock.advance(0)
-  expect(prompts[0]).toContain('목표: 결제 오류 수정')
+  // Setting the suggested goal leaves nothing in the chat.
+  expect(prompts).toEqual([])
   expect(await ui.find({ type: 'Text', text: /추정 목표/ })).toBe(undefined)
   expect(await ui.find({ type: 'Text', text: /진행 중/ })).not.toBe(undefined)
   expect(await ui.find({ type: 'Text', text: /결제 오류/ })).not.toBe(undefined)
@@ -538,7 +554,8 @@ test('a CHANGE verdict offers to keep or change the goal, and change sets it', a
   expect(await ui.find({ key: 'keep-goal' })).not.toBe(undefined)
   await ui.press({ key: 'change-goal' })
   await clock.advance(0)
-  expect(prompts.some(text => text.includes('목표: 결제 오류 수정'))).toBe(true)
+  expect(prompts).toEqual([])
+  expect(await ui.find({ type: 'Text', text: /결제 오류 수정/ })).not.toBe(undefined)
   expect(await ui.find({ type: 'Text', text: /목표 변경 제안/ })).toBe(undefined)
   expect(await ui.find({ type: 'Text', text: /진행 중/ })).not.toBe(undefined)
   await ui.unmount()
@@ -548,7 +565,6 @@ test('keeping the goal hides the proposal and tells the next judgement', async (
   const { clock, judgements, forks } = await setUp($, on, CHANGE)
 
   await $.turn.complete(TURN)
-  await $.turn.complete({ ...TURN, turnId: 't2' })
   await clock.advance(0)
   // A waiting proposal is not judged again.
   await $.turn.complete({ ...TURN, turnId: 't3' })
@@ -767,7 +783,7 @@ test('a refused done rename asks Claude for the title only', async ($, on) => {
   })
 
   await $.command.run(DONE)
-  await clock.advance(0)
+  await clock.advance(RENAME_WAIT_MS)
   expect(prompts.length).toBe(1)
   expect(prompts[0]).toContain('[완료]')
   expect(prompts[0]).not.toContain('```handoff')

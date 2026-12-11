@@ -317,29 +317,57 @@ const makeTitle = async ($: EngineInterface, text: string) => {
   }
 }
 
-// Calls the app's rename tool itself, so no conversation turn is spent.
-const renameTo = async ($: EngineInterface, title: string) => {
-  try {
-    const result = await $.tool.call({
-      tool: SET_TITLE_TOOL,
-      session_id: 'self',
-      title,
-    })
+const MAX_SHORT_TITLE = 18
+const RENAME_TRIES = 3
+const RENAME_RETRY_MS = 1500
 
-    return result.deny === undefined && result.isError !== true
-  } catch {
-    return false
-  }
+// Used when the side completion gives no title: the goal's own opening words,
+// cut to what the sidebar shows, so setting a goal never needs a chat turn.
+export const shortTitle = (text: string) => {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  const first = flat.split(/[.。!?]\s/)[0] ?? flat
+
+  return first.length <= MAX_SHORT_TITLE
+    ? first
+    : `${first.slice(0, MAX_SHORT_TITLE).trimEnd()}…`
 }
 
-// The short title once the session is renamed, else null so the caller can
-// fall back to asking Claude.
-const renameSession = async ($: EngineInterface, text: string) => {
-  const title = await makeTitle($, text)
+// Calls the app's rename tool itself, so no conversation turn is spent.
+// Resolves null once renamed, else why the last try failed.
+const renameTo = async ($: EngineInterface, title: string) => {
+  let reason = ''
 
-  return title !== null && (await renameTo($, `${GOAL_PREFIX}${title}`))
-    ? title
-    : null
+  for (let n = 0; n < RENAME_TRIES; n += 1) {
+    if (n > 0) {
+      await $.clock.sleep(RENAME_RETRY_MS)
+    }
+
+    try {
+      const result = await $.tool.call({
+        tool: SET_TITLE_TOOL,
+        session_id: 'self',
+        title,
+      })
+
+      if (result.deny === undefined && result.isError !== true) {
+        return null
+      }
+
+      reason = result.deny ?? (result.text || 'error')
+    } catch (error) {
+      reason = String(error)
+    }
+  }
+
+  return reason
+}
+
+// Renames the session to the goal's short title, without a chat turn.
+const renameSession = async ($: EngineInterface, text: string) => {
+  const title = (await makeTitle($, text)) ?? shortTitle(text)
+  const failure = await renameTo($, `${GOAL_PREFIX}${title}`)
+
+  return failure === null ? { title } : { title: null, failure }
 }
 
 const setGoal = async ($: EngineInterface, text: string) => {
@@ -347,26 +375,20 @@ const setGoal = async ($: EngineInterface, text: string) => {
   await update($, suggestion, () => null)
   // A command.run hook must not wait on the model; rename once it returns.
   void $.clock.after(0, async () => {
-    const title = await renameSession($, text)
+    const renamed = await renameSession($, text)
 
-    if (title !== null) {
-      // Kept for the "[완료]" title, since the plugin cannot read the current one.
-      await changeGoal($, current =>
-        current?.text === text ? { ...current, title } : current,
-      )
+    if (renamed.title === null) {
+      // No chat turn for a title: the session keeps its name and says why.
+      $.ui.toast(`session-goal: 세션 제목을 바꾸지 못했습니다. ${renamed.failure}`)
 
       return
     }
 
-    await update($, skipNextJudgement, () => true)
-    askClaude(
-      $,
-      [
-        `새 세션 목표: ${text}`,
-        `${SET_TITLE_TOOL}로 이 세션(session_id "self")의 제목을 "${GOAL_PREFIX}<짧은 제목>"으로 바꾸세요.`,
-        TITLE_RULES,
-        '제목 변경 외의 작업은 시작하지 말고, 한 문장으로만 답하세요.',
-      ].join('\n'),
+    const { title } = renamed
+
+    // Kept for the "[완료]" title, since the plugin cannot read the current one.
+    await changeGoal($, current =>
+      current?.text === text ? { ...current, title } : current,
     )
   })
 }
@@ -510,7 +532,7 @@ const writeHandoff = async ($: EngineInterface, text: string) => {
 const renameDone = async ($: EngineInterface, target: Goal) => {
   const title = target.title ?? (await makeTitle($, target.text))
 
-  return title !== null && (await renameTo($, `${DONE_PREFIX}${title}`))
+  return title !== null && (await renameTo($, `${DONE_PREFIX}${title}`)) === null
 }
 
 // Asks Claude only for the parts the plugin could not do itself.
